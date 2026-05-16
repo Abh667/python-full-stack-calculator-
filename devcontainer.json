@@ -1,0 +1,15 @@
+{
+  "name": "Python Calculator",
+  "image": "python:3.11",
+  "forwardPorts": [
+    5001
+  ],
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python"
+      ]
+    }
+  },
+  "postCreateCommand": "pip install flask pytest"
+}

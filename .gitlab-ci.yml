@@ -1,0 +1,138 @@
+stages:
+  - test
+  - build
+  - push
+  - deploy
+
+variables:
+  # Docker-in-Docker (DinD) configuration
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  # Artifactory configuration (uses internal Docker network name)
+  ARTIFACTORY_URL: "http://artifactory:8082"
+  ARTIFACTORY_REPO: "docker-local"
+  IMAGE_NAME: "calculator-app"
+
+# Test stage - runs on all branches and merge requests
+test:
+  stage: test
+  image: python:3.11-slim
+  before_script:
+    - pip install --no-cache-dir -r requirements.txt
+  script:
+    - echo "Running tests..."
+    - python -m pytest test_calculator.py -v
+    - echo "✅ All tests passed!"
+  only:
+    - branches
+    - merge_requests
+
+lint:
+  stage: test
+  image: python:3.11-slim
+  before_script:
+    - pip install --no-cache-dir -r requirements.txt
+    - pip install pylint
+  script:
+    - echo "Running Linting..."
+    - pylint calculator.py
+    - echo "✅ All linting passed!"
+  only:
+    - branches
+    - merge_requests
+
+# Build stage - builds Docker image using Docker-in-Docker
+build:
+  stage: build
+  # Use Docker-in-Docker image to build Docker images inside CI job
+  image: docker:24-dind
+  services:
+    # DinD service provides isolated Docker daemon for building images
+    - docker:24-dind
+  before_script:
+    # Login to GitLab Container Registry (credentials auto-provided by GitLab)
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - echo "Building Docker image..."
+    # Build image with branch/tag name and latest tag
+    - docker build -t $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_SLUG -t $CI_REGISTRY_IMAGE:latest .
+    - echo "Pushing to GitLab Container Registry..."
+    # Push both tags to GitLab's built-in container registry
+    - docker push $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_SLUG
+    - docker push $CI_REGISTRY_IMAGE:latest
+    - echo "✅ Image built and pushed to GitLab registry!"
+  only:
+    - branches
+    - tags
+
+# Push to Artifactory stage - pushes to Artifactory OSS (optional)
+deploy_artifactory:
+  stage: push
+  image: docker:24-dind
+  services:
+    - docker:24-dind
+  variables:
+    # Construct full Artifactory image URL
+    ARTIFACTORY_FULL_URL: "${ARTIFACTORY_URL}/${ARTIFACTORY_REPO}/${IMAGE_NAME}"
+  before_script:
+    # Check if Artifactory credentials are configured (optional step)
+    - |
+      if [ -z "$ARTIFACTORY_USERNAME" ] || [ -z "$ARTIFACTORY_PASSWORD" ]; then
+        echo "⚠️  Artifactory credentials not set. Skipping Artifactory push."
+        exit 0
+      fi
+    - echo "Logging into Artifactory..."
+    - echo "$ARTIFACTORY_PASSWORD" | docker login -u "$ARTIFACTORY_USERNAME" --password-stdin "$ARTIFACTORY_URL"
+  script:
+    - echo "Tagging image for Artifactory..."
+    - docker pull $CI_REGISTRY_IMAGE:latest
+    - docker tag $CI_REGISTRY_IMAGE:latest $ARTIFACTORY_FULL_URL:$CI_COMMIT_REF_SLUG
+    - docker tag $CI_REGISTRY_IMAGE:latest $ARTIFACTORY_FULL_URL:latest
+    - echo "Pushing to Artifactory..."
+    - docker push $ARTIFACTORY_FULL_URL:$CI_COMMIT_REF_SLUG
+    - docker push $ARTIFACTORY_FULL_URL:latest
+    - echo "✅ Image pushed to Artifactory!"
+    - 'echo "Image available at: ${ARTIFACTORY_FULL_URL}:latest"'
+  only:
+    - branches
+    - tags
+  # Manual stage - must be triggered from GitLab UI
+  when: manual
+  # Allow pipeline to succeed even if this step fails (optional step)
+  allow_failure: true
+
+# Deploy to Render - triggers Render deployment hook
+deploy_render:
+  stage: deploy
+  image: curlimages/curl:latest
+  variables:
+    # Render deployment configuration (values set in GitLab CI/CD variables)
+    RENDER_DEPLOY_URL: "https://api.render.com/deploy/${RENDER_SERVICE_ID}?key=${RENDER_DEPLOY_KEY}"
+  before_script:
+    - |
+      if [ -z "$RENDER_SERVICE_ID" ] || [ -z "$RENDER_DEPLOY_KEY" ]; then
+        echo "❌ Error: RENDER_SERVICE_ID and RENDER_DEPLOY_KEY must be set in GitLab CI/CD variables"
+        exit 1
+      fi
+  script:
+    - echo "Triggering Render deployment for service ${RENDER_SERVICE_ID}..."
+    - |
+      response=$(curl -s -w "\n%{http_code}" -X GET "$RENDER_DEPLOY_URL")
+      http_code=$(echo "$response" | tail -n1)
+      body=$(echo "$response" | sed '$d')
+      
+      echo "Response: $body"
+      
+      if [ "$http_code" -eq 200 ] || [ "$http_code" -eq 201 ]; then
+        echo "✅ Render deployment triggered successfully!"
+      else
+        echo "❌ Deployment failed with HTTP code: $http_code"
+        exit 1
+      fi
+  only:
+    - main
+  needs:
+    - test
+    - lint
+    - build
+
